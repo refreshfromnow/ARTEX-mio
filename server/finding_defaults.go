@@ -83,7 +83,10 @@ RETURNING id`,
 		"发现入库核验",
 		"漏洞发现入库前独立质量复核员：以最小化只读复现或历史证据对照过滤误报，不通过通用对话入口运行。",
 	).Scan(&agentID)
-	if err != nil {
+	if err == nil {
+		// Row was freshly inserted; invalidate any prior negative cache entry.
+		s.m.pg.InvalidateAgentCache(agent.VerifierAgentKey)
+	} else {
 		// Row already existed (sql.ErrNoRows from DO NOTHING) or lookup fallback.
 		a, lookupErr := s.m.pg.GetAgentByKey(agent.VerifierAgentKey)
 		if lookupErr != nil || a == nil {

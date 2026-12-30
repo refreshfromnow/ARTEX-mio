@@ -772,7 +772,7 @@ func VerifyFinding(ctx context.Context, req VerifyFindingRequest) (*VerifyFindin
 	}
 
 	// Isolated working directory: <taskDir>/verify/v<nonce> (inside task sandbox when enabled).
-	var runDir, tmpDir string
+	var runDir, tmpDir, hostRoot string
 	sbMgr := sandbox.Default()
 	sandboxActive := sbMgr != nil && sbMgr.Enabled() && req.TaskID > 0
 	if sandboxActive {
@@ -780,7 +780,7 @@ func VerifyFinding(ctx context.Context, req VerifyFindingRequest) (*VerifyFindin
 		sbMgr.Acquire(sbTarget)
 		defer sbMgr.Release(sbTarget)
 		ctx = sandbox.WithTarget(ctx, sbTarget)
-		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		hostRoot = sbMgr.Config().LocalRootFor(sbTarget)
 		runDir = filepath.Join(hostRoot, "verify", "v"+nonce)
 		_ = os.MkdirAll(runDir, 0o755)
 	} else {
@@ -797,6 +797,11 @@ func VerifyFinding(ctx context.Context, req VerifyFindingRequest) (*VerifyFindin
 	}
 
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	if sandboxActive {
+		ctx = intercept.WithReviewWorkspaceRoot(ctx, sandbox.ContainerWorkDir, hostRoot)
+	} else {
+		ctx = intercept.WithReviewWorkspaceRoot(ctx, "", "")
+	}
 	ctx = WithRunInfo(ctx, RunInfo{
 		TaskID:        req.TaskID,
 		ExplorationID: expID,
@@ -880,20 +885,21 @@ func VerifyFinding(ctx context.Context, req VerifyFindingRequest) (*VerifyFindin
 	defer cancel()
 
 	opts := agentcore.Options{
-		Provider:       req.Provider,
-		SystemPrompt:   []string{sysPrompt},
-		Tools:          tools,
-		PermissionMode: permission.ModeBypass,
-		EnableWebFetch: false,
-		BashEnv:        bashEnv,
-		WorkingDir:     runDir,
-		MaxTurns:       maxTurns,
-		MaxDuration:    budget,
-		ToolOutputDir:  cmdOutDir(runDir),
-		Compaction:     compactionConfig(req.Window),
-		NonStreaming:   req.NonStreaming,
-		MaxTokens:      req.MaxTokens,
-		SessionID:      verifySessionID,
+		Provider:        req.Provider,
+		SystemPrompt:    []string{sysPrompt},
+		Tools:           tools,
+		DisallowedTools: sandboxDisallowedTools(),
+		PermissionMode:  permission.ModeBypass,
+		EnableWebFetch:  false,
+		BashEnv:         bashEnv,
+		WorkingDir:      runDir,
+		MaxTurns:        maxTurns,
+		MaxDuration:     budget,
+		ToolOutputDir:   cmdOutDir(runDir),
+		Compaction:      compactionConfig(req.Window),
+		NonStreaming:    req.NonStreaming,
+		MaxTokens:       req.MaxTokens,
+		SessionID:       verifySessionID,
 	}
 	if req.Hooks != nil {
 		opts.Hooks = req.Hooks
