@@ -75,6 +75,19 @@ func WithPublisher(ctx context.Context, publish Publisher) context.Context {
 	return context.WithValue(ctx, publisherKey{}, publish)
 }
 
+// Detach removes any inherited side-question publisher, capture handle, and
+// active model-attempt marker so nested or auxiliary sessions cannot overwrite
+// the parent session's checkpoint snapshot.
+func Detach(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	ctx = context.WithValue(ctx, publisherKey{}, nil)
+	ctx = context.WithValue(ctx, captureKey{}, nil)
+	ctx = context.WithValue(ctx, attemptKey{}, nil)
+	return ctx
+}
+
 type Capture struct {
 	mu      sync.Mutex
 	parent  Parent

@@ -21,6 +21,9 @@ const DefaultTaskIntelligence = true
 
 var ErrIntelligenceInvalid = errors.New("invalid intelligence")
 var ErrIntelligenceNotFound = errors.New("intelligence not found")
+var ErrIntelligenceReadOnly = errors.New("intelligence is read-only")
+
+const maxIntelligenceEvidenceBytes = 8192
 
 type IntelligenceInput struct {
 	Kind       string  `json:"kind"`
@@ -42,6 +45,21 @@ type Intelligence struct {
 	Inherited     bool                `json:"inherited"`
 	SourceSession string              `json:"source_session,omitempty"`
 	Credentials   *CredentialAnalysis `json:"credentials,omitempty"`
+	// Created and PrevStatus carry write-path metadata for server-side wake-up
+	// deduplication without changing the JSON wire format.
+	Created    bool   `json:"-"`
+	PrevStatus string `json:"-"`
+}
+type IntelligenceStatusUpdate struct {
+	Status     string `json:"status"`
+	Evidence   string `json:"evidence,omitempty"`
+	Confidence string `json:"confidence,omitempty"`
+}
+type IntelligenceOverview struct {
+	Total      int             `json:"total"`
+	Counts     map[string]int  `json:"counts"`
+	OpenCounts map[string]int  `json:"open_counts"`
+	Items      []*Intelligence `json:"items"`
 }
 type IntelligenceFilter struct {
 	TaskID  int64
@@ -139,6 +157,7 @@ func intelligenceFingerprint(in IntelligenceInput) string {
 }
 
 const intelligenceCols = `id,task_id,node_id,kind,title,content,evidence,confidence,status,asset_ids,worker,created_at,updated_at,credential_analysis`
+const intelligenceQualifiedCols = `i.id,i.task_id,i.node_id,i.kind,i.title,i.content,i.evidence,i.confidence,i.status,i.asset_ids,i.worker,i.created_at,i.updated_at,i.credential_analysis`
 
 // Resolve provenance from the graph, never from a worker's display number.
 // A fact with ambiguous/missing parents deliberately has no exact session link.
@@ -211,16 +230,27 @@ func (d *DB) RecordIntelligence(ctx context.Context, taskID, nodeID int64, worke
 		}
 	}
 	assets, _ := json.Marshal(in.AssetIDs)
+	fp := intelligenceFingerprint(in)
+	var prevStatus string
+	existed := false
+	err = tx.QueryRowContext(ctx, `SELECT status FROM task_intelligence WHERE task_id=$1 AND kind=$2 AND fingerprint=$3`, taskID, in.Kind, fp).Scan(&prevStatus)
+	if err == nil {
+		existed = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 	item, err := scanIntelligence(tx.QueryRowContext(ctx, `INSERT INTO task_intelligence(task_id,node_id,kind,title,content,evidence,confidence,status,asset_ids,worker,fingerprint)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
  ON CONFLICT(task_id,kind,fingerprint) DO UPDATE SET updated_at=now(),
  evidence=CASE WHEN task_intelligence.confidence='inferred' AND EXCLUDED.confidence='observed' OR task_intelligence.status IN ('unverified','suspected','pending') AND EXCLUDED.status NOT IN ('unverified','suspected','pending') THEN EXCLUDED.evidence ELSE task_intelligence.evidence END,
  confidence=CASE WHEN task_intelligence.confidence='observed' THEN 'observed' ELSE EXCLUDED.confidence END,
  status=CASE WHEN task_intelligence.status IN ('unverified','suspected','pending') THEN EXCLUDED.status ELSE task_intelligence.status END
- RETURNING `+intelligenceCols, taskID, node, in.Kind, in.Title, in.Content, in.Evidence, in.Confidence, in.Status, string(assets), worker, intelligenceFingerprint(in)))
+ RETURNING `+intelligenceCols, taskID, node, in.Kind, in.Title, in.Content, in.Evidence, in.Confidence, in.Status, string(assets), worker, fp))
 	if err != nil {
 		return nil, err
 	}
+	item.Created = !existed
+	item.PrevStatus = prevStatus
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -228,9 +258,10 @@ func (d *DB) RecordIntelligence(ctx context.Context, taskID, nodeID int64, worke
 }
 
 // Direct task inheritance is explicit; shared asset membership alone grants no task provenance.
+// A soft-deleted requesting task cannot read its own or inherited records.
 func intelligenceScope() string {
 	return ` FROM task_intelligence i JOIN tasks t ON t.id=i.task_id AND t.deleted_at IS NULL WHERE
- ($1::bigint=0 OR i.task_id=$1 OR EXISTS(SELECT 1 FROM task_relations r WHERE r.task_id=$1 AND r.source_task_id=i.task_id))
+ ($1::bigint=0 OR (EXISTS(SELECT 1 FROM tasks owner WHERE owner.id=$1 AND owner.deleted_at IS NULL) AND (i.task_id=$1 OR EXISTS(SELECT 1 FROM task_relations r WHERE r.task_id=$1 AND r.source_task_id=i.task_id))))
  AND ($2::bigint=0 OR i.asset_ids @> jsonb_build_array($2::bigint))`
 }
 func (d *DB) ListIntelligence(ctx context.Context, f IntelligenceFilter) (*IntelligencePage, error) {
@@ -287,11 +318,298 @@ func (d *DB) ListIntelligence(ctx context.Context, f IntelligenceFilter) (*Intel
 	return page, rows.Err()
 }
 func (d *DB) GetIntelligence(ctx context.Context, id int64) (*Intelligence, error) {
-	item, err := scanIntelligence(d.QueryRowContext(ctx, `SELECT i.id,i.task_id,i.node_id,i.kind,i.title,i.content,i.evidence,i.confidence,i.status,i.asset_ids,i.worker,i.created_at,i.updated_at,i.credential_analysis`+intelligenceSourceSession+` FROM task_intelligence i JOIN tasks t ON t.id=i.task_id AND t.deleted_at IS NULL WHERE i.id=$1`, id), true)
+	item, err := scanIntelligence(d.QueryRowContext(ctx, `SELECT `+intelligenceQualifiedCols+intelligenceSourceSession+` FROM task_intelligence i JOIN tasks t ON t.id=i.task_id AND t.deleted_at IS NULL WHERE i.id=$1`, id), true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrIntelligenceNotFound
 	}
 	return item, err
+}
+
+// GetIntelligenceInTaskScope reads a single intelligence record strictly within
+// taskID or its direct non-deleted source tasks (via task_relations). Inherited
+// records are tagged with Inherited=true. Deleted requesting tasks and unrelated
+// tasks are rejected with ErrIntelligenceNotFound.
+func (d *DB) GetIntelligenceInTaskScope(ctx context.Context, taskID, id int64) (*Intelligence, error) {
+	if taskID <= 0 || id <= 0 {
+		return nil, ErrIntelligenceNotFound
+	}
+	query := `SELECT ` + intelligenceQualifiedCols + intelligenceSourceSession + intelligenceScope() + ` AND i.id=$3`
+	item, err := scanIntelligence(d.QueryRowContext(ctx, query, taskID, int64(0), id), true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrIntelligenceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	item.Inherited = item.TaskID != taskID
+	return item, nil
+}
+
+// GetIntelligenceByIDsInTaskScope reads multiple intelligence records strictly
+// within taskID or its direct non-deleted source tasks, preserving the deduped
+// input ID order. Records outside scope or owned by deleted tasks are omitted.
+func (d *DB) GetIntelligenceByIDsInTaskScope(ctx context.Context, taskID int64, ids []int64) ([]*Intelligence, error) {
+	if len(ids) == 0 {
+		return []*Intelligence{}, nil
+	}
+	if taskID <= 0 {
+		return nil, ErrIntelligenceNotFound
+	}
+	seen := make(map[int64]bool, len(ids))
+	unique := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return []*Intelligence{}, nil
+	}
+	query := `SELECT ` + intelligenceQualifiedCols + intelligenceSourceSession + intelligenceScope() + ` AND i.id=ANY($3::bigint[])`
+	rows, err := d.QueryContext(ctx, query, taskID, int64(0), unique)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := make(map[int64]*Intelligence, len(unique))
+	for rows.Next() {
+		item, e := scanIntelligence(rows, true)
+		if e != nil {
+			return nil, e
+		}
+		item.Inherited = item.TaskID != taskID
+		byID[item.ID] = item
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]*Intelligence, 0, len(byID))
+	for _, id := range unique {
+		if item, ok := byID[id]; ok {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+// IntelligenceOverviewInTaskScope returns task-scoped intelligence counts and a
+// priority-ordered slice of records so unverified/verified credentials and active
+// leads are never crowded out by large numbers of invalid/dismissed rows.
+func (d *DB) IntelligenceOverviewInTaskScope(ctx context.Context, taskID int64, limit int) (*IntelligenceOverview, error) {
+	if taskID <= 0 {
+		return nil, ErrIntelligenceNotFound
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	ov := &IntelligenceOverview{
+		Counts:     map[string]int{"credential": 0, "lead": 0, "sensitive_data": 0},
+		OpenCounts: map[string]int{},
+		Items:      []*Intelligence{},
+	}
+	scope := intelligenceScope()
+	rows, err := d.QueryContext(ctx, `SELECT i.kind,i.status,count(*)`+scope+` GROUP BY i.kind,i.status`, taskID, int64(0))
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var kind, status string
+		var n int
+		if err = rows.Scan(&kind, &status, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ov.Total += n
+		ov.Counts[kind] += n
+		switch kind + ":" + status {
+		case "credential:unverified", "credential:verified",
+			"lead:pending", "lead:in_progress",
+			"sensitive_data:suspected", "sensitive_data:confirmed":
+			ov.OpenCounts[kind+":"+status] = n
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if ov.Total == 0 {
+		return ov, nil
+	}
+	query := `SELECT ` + intelligenceQualifiedCols + intelligenceSourceSession + scope + `
+ ORDER BY
+   CASE
+     WHEN i.kind='credential' AND i.status='unverified' THEN 1
+     WHEN i.kind='credential' AND i.status='verified' THEN 2
+     WHEN i.kind='lead' AND i.status IN ('in_progress','pending') THEN 3
+     WHEN i.kind='sensitive_data' AND i.status IN ('confirmed','suspected') THEN 4
+     ELSE 5
+   END ASC,
+   i.updated_at DESC,
+   i.id DESC
+ LIMIT $3`
+	rows, err = d.QueryContext(ctx, query, taskID, int64(0), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		item, e := scanIntelligence(rows, true)
+		if e != nil {
+			return nil, e
+		}
+		item.Inherited = item.TaskID != taskID
+		ov.Items = append(ov.Items, item)
+	}
+	return ov, rows.Err()
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func mergeIntelligenceEvidence(orig, status, added string) string {
+	orig = strings.TrimSpace(utf8Clean(orig))
+	added = strings.TrimSpace(utf8Clean(added))
+	if added == "" {
+		return truncateUTF8Bytes(orig, maxIntelligenceEvidenceBytes)
+	}
+	if orig == "" {
+		return truncateUTF8Bytes(added, maxIntelligenceEvidenceBytes)
+	}
+	if strings.HasSuffix(orig, added) {
+		return truncateUTF8Bytes(orig, maxIntelligenceEvidenceBytes)
+	}
+	sep := fmt.Sprintf("\n\n[验证依据(%s)] ", status)
+	combined := orig + sep + added
+	if len(combined) <= maxIntelligenceEvidenceBytes {
+		return combined
+	}
+	const marker = "\n...[原证据已截断]"
+	const ellipsis = "…"
+	addBlock := sep + added
+	half := maxIntelligenceEvidenceBytes / 2
+	if len(addBlock) > half {
+		addBlock = truncateUTF8Bytes(addBlock, half-len(ellipsis)) + ellipsis
+	}
+	origBudget := maxIntelligenceEvidenceBytes - len(addBlock) - len(marker)
+	if origBudget < 0 {
+		origBudget = 0
+	}
+	return truncateUTF8Bytes(orig, origBudget) + marker + addBlock
+}
+
+// ApplyIntelligenceStatusUpdate validates an agent status transition and computes
+// the updated status, merged evidence (bounded to 8192 bytes), and confidence.
+func ApplyIntelligenceStatusUpdate(item *Intelligence, upd IntelligenceStatusUpdate) (status, evidence, confidence string, err error) {
+	if item == nil {
+		return "", "", "", ErrIntelligenceNotFound
+	}
+	status = strings.TrimSpace(upd.Status)
+	addedEvidence := strings.TrimSpace(utf8Clean(upd.Evidence))
+	reqConf := strings.TrimSpace(upd.Confidence)
+	if !ValidIntelligenceStatus(item.Kind, status) {
+		return "", "", "", fmt.Errorf("%w: 状态 %q 对类别 %q 无效", ErrIntelligenceInvalid, status, item.Kind)
+	}
+	if reqConf != "" && reqConf != "observed" && reqConf != "inferred" {
+		return "", "", "", fmt.Errorf("%w: confidence 必须为 observed/inferred", ErrIntelligenceInvalid)
+	}
+	confirming := (item.Kind == "credential" && status == "verified") || (item.Kind == "sensitive_data" && status == "confirmed")
+	if confirming {
+		if addedEvidence == "" {
+			return "", "", "", fmt.Errorf("%w: 将 %s 标记为 %s 必须提供非空实测验证 evidence", ErrIntelligenceInvalid, item.Kind, status)
+		}
+		if reqConf == "inferred" {
+			return "", "", "", fmt.Errorf("%w: 推测(inferred)不能标记为 %s", ErrIntelligenceInvalid, status)
+		}
+		confidence = "observed"
+	} else {
+		if reqConf != "" {
+			confidence = reqConf
+		} else if item.Confidence != "" {
+			confidence = item.Confidence
+		} else {
+			confidence = "observed"
+		}
+	}
+	evidence = mergeIntelligenceEvidence(item.Evidence, status, addedEvidence)
+	return status, evidence, confidence, nil
+}
+
+// UpdateIntelligenceStatusWithEvidence updates a current-task intelligence item's
+// status with strict evidence validation, appending verification evidence to the
+// original discovery evidence within the 8192-byte budget. Inherited items from
+// source tasks are read-only and return ErrIntelligenceReadOnly.
+func (d *DB) UpdateIntelligenceStatusWithEvidence(ctx context.Context, taskID, id int64, upd IntelligenceStatusUpdate) (*Intelligence, error) {
+	if taskID <= 0 || id <= 0 {
+		return nil, ErrIntelligenceNotFound
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var ownerID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&ownerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrIntelligenceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	item, err := scanIntelligence(tx.QueryRowContext(ctx, `SELECT `+intelligenceQualifiedCols+` FROM task_intelligence i JOIN tasks t ON t.id=i.task_id AND t.deleted_at IS NULL WHERE i.id=$1 FOR UPDATE OF i`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrIntelligenceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if item.TaskID != taskID {
+		var inherited bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_relations WHERE task_id=$1 AND source_task_id=$2)`, taskID, item.TaskID).Scan(&inherited); err != nil {
+			return nil, err
+		}
+		if inherited {
+			return nil, fmt.Errorf("%w: 继承自来源任务 #%d 的情报为只读，不能修改状态", ErrIntelligenceReadOnly, item.TaskID)
+		}
+		return nil, ErrIntelligenceNotFound
+	}
+	newStatus, newEvidence, newConfidence, err := ApplyIntelligenceStatusUpdate(item, upd)
+	if err != nil {
+		return nil, err
+	}
+	prevStatus := item.Status
+	updated, err := scanIntelligence(tx.QueryRowContext(ctx, `UPDATE task_intelligence i
+ SET status=$3, evidence=$4, confidence=$5, updated_at=now()
+ FROM tasks t
+ WHERE t.id=i.task_id AND t.deleted_at IS NULL AND i.id=$1 AND i.task_id=$2
+ RETURNING `+intelligenceQualifiedCols+intelligenceSourceSession, id, taskID, newStatus, newEvidence, newConfidence), true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrIntelligenceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	updated.PrevStatus = prevStatus
+	updated.Inherited = false
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 func (d *DB) UpdateIntelligenceStatus(ctx context.Context, taskID, id int64, status string) error {
 	item, err := d.GetIntelligence(ctx, id)

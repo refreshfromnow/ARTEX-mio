@@ -276,6 +276,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, m.dir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
+		wireIntelligenceCallbacks(m.pg, func(taskID int64, ev agent.TriggerEvent) {
+			s.notifyTaskIntelligence(taskID, ev)
+		})
+		s.seedFindingVerifierAgent()
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
 		if err := s.seedFindingRetester(); err != nil {
@@ -329,6 +333,22 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
+}
+
+// notifyTaskIntelligence forwards an intelligence trigger event to a running
+// task without reviving paused, queued, deleting, settling, or terminal tasks.
+func (s *Server) notifyTaskIntelligence(taskID int64, ev agent.TriggerEvent) bool {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return false
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return false
+	}
+	if s.engine != nil && (s.engine.IsPaused(t.ID) || s.engine.IsDeleting(t.ID) || s.engine.isSettling(t.ID)) {
+		return false
+	}
+	return t.NotifyIntelligence(ev)
 }
 
 // Close waits for proxy pool supervision to stop and stops running sandboxes before DB close.
@@ -4272,6 +4292,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"browser_screenshot_timestamp_enabled": s.m.pg.GetBool(settingScreenshotTimestamp, defaultScreenshotTimestamp),
 		"opsec_enabled":                        s.m.pg.GetBool(settingOpsecEnabled, false),
 		"agent_traffic_binding":                s.m.pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding),
+		"finding_verify_enabled":               s.findingVerifyEnabled(),
+		"finding_verify_mode":                  s.findingVerifyMode(),
 		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence),
 		db.SettingTaskAutoTitle:                s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
 		db.SettingChatAutoTitle:                s.m.pg.GetBool(db.SettingChatAutoTitle, false),
@@ -4371,7 +4393,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		BrowserScreenshot   *bool `json:"browser_screenshot_enabled"`
 		ScreenshotTimestamp *bool `json:"browser_screenshot_timestamp_enabled"`
 		OpsecEnabled        *bool `json:"opsec_enabled"`
-		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
+		AgentTrafficBinding  *bool   `json:"agent_traffic_binding"`
+		FindingVerifyEnabled *bool   `json:"finding_verify_enabled"`
+		FindingVerifyMode    *string `json:"finding_verify_mode"`
 		TaskIntelligence    *bool `json:"task_intelligence_enabled"`
 		TaskAutoTitle       *bool `json:"task_auto_title_enabled"`
 		ChatAutoTitle       *bool `json:"chat_auto_title_enabled"`
@@ -4422,6 +4446,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.FindingVerifyMode != nil {
+		mode, ok := agent.NormalizeFindingVerifyMode(*req.FindingVerifyMode)
+		if !ok {
+			writeErr(w, 400, "finding_verify_mode 仅支持 active 或 readonly")
+			return
+		}
+		req.FindingVerifyMode = &mode
 	}
 	if req.EgressProbeURL != nil {
 		value := strings.TrimSpace(*req.EgressProbeURL)
@@ -4581,6 +4613,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AgentTrafficBinding != nil {
 		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FindingVerifyEnabled != nil {
+		if err := s.m.pg.SetBool(settingFindingVerifyEnabled, *req.FindingVerifyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FindingVerifyMode != nil {
+		if err := s.m.pg.SetSetting(settingFindingVerifyMode, *req.FindingVerifyMode); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

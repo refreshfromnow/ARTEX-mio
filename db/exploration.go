@@ -999,6 +999,58 @@ func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	return out, rows.Err()
 }
 
+// IntentParentNodes returns an intent's direct upstream RelDerivedFrom parent
+// nodes (fact/finding only, excluding the task root origin fact), resolving
+// both local nodes and nodes inherited from direct source tasks.
+func (s *ExplorationStore) IntentParentNodes(intentID int64) ([]*Node, error) {
+	if s == nil || intentID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT src_id
+		FROM exploration_edges
+		WHERE exploration_id=$1 AND dst_id=$2 AND rel=$3
+		ORDER BY created_at ASC, src_id ASC`, s.expID, intentID, RelDerivedFrom)
+	if err != nil {
+		return nil, err
+	}
+	var srcIDs []int64
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			srcIDs = append(srcIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	out := make([]*Node, 0, len(srcIDs))
+	for _, id := range srcIDs {
+		n, err := s.GetNodeWithSources(id)
+		if err != nil {
+			return nil, err
+		}
+		if n == nil {
+			continue
+		}
+		if n.Kind != KindFact && n.Kind != KindFinding {
+			continue
+		}
+		if n.Kind == KindFact && n.State == StateOrigin {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
 // FactsYielded returns the ids of fact nodes an intent produced (intent --yields-->
 // fact), oldest first. Used to spell out the round's incremental facts to the planner
 // alongside the finished worker's output. Best-effort: returns nil for an intent with

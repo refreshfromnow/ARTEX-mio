@@ -9,6 +9,7 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { localizedError } from "@/i18n/errors";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
@@ -21,18 +22,25 @@ export function TrafficRecordingCard({
   loaded,
   trafficCapture,
   agentTrafficBinding,
+  findingVerifyEnabled = true,
+  findingVerifyMode = "active",
   onSettingsUpdated,
 }: {
   loaded: boolean;
   trafficCapture: boolean;
   agentTrafficBinding: boolean;
+  findingVerifyEnabled?: boolean;
+  findingVerifyMode?: "active" | "readonly";
   onSettingsUpdated: (s: Settings) => void;
 }) {
   const { t } = useLiveTranslation();
   const [savingCapture, setSavingCapture] = React.useState(false);
   const [savingBinding, setSavingBinding] = React.useState(false);
+  const [savingVerify, setSavingVerify] = React.useState(false);
   const [captureVal, setCaptureVal] = React.useState(trafficCapture);
   const [bindingVal, setBindingVal] = React.useState(agentTrafficBinding);
+  const [verifyEnabledVal, setVerifyEnabledVal] = React.useState(findingVerifyEnabled);
+  const [verifyModeVal, setVerifyModeVal] = React.useState<"active" | "readonly">(findingVerifyMode);
 
   React.useEffect(() => {
     setCaptureVal(trafficCapture);
@@ -41,6 +49,14 @@ export function TrafficRecordingCard({
   React.useEffect(() => {
     setBindingVal(agentTrafficBinding);
   }, [agentTrafficBinding]);
+
+  React.useEffect(() => {
+    setVerifyEnabledVal(findingVerifyEnabled);
+  }, [findingVerifyEnabled]);
+
+  React.useEffect(() => {
+    setVerifyModeVal(findingVerifyMode);
+  }, [findingVerifyMode]);
 
   const toggleTraffic = (v: boolean) => {
     setCaptureVal(v);
@@ -68,6 +84,41 @@ export function TrafficRecordingCard({
         toast.error(t("settings.saveFailed", { message: localizedError(e, t) }));
       })
       .finally(() => setSavingBinding(false));
+  };
+
+  const toggleFindingVerify = (v: boolean) => {
+    setVerifyEnabledVal(v);
+    setSavingVerify(true);
+    api
+      .setSettings({ finding_verify_enabled: v })
+      .then((s) => {
+        onSettingsUpdated(s);
+        toast.success(v ? t("settings.findingVerifyEnabled") : t("settings.findingVerifyDisabled"));
+      })
+      .catch((e) => {
+        setVerifyEnabledVal(!v);
+        toast.error(t("settings.saveFailed", { message: localizedError(e, t) }));
+      })
+      .finally(() => setSavingVerify(false));
+  };
+
+  const changeFindingVerifyMode = (nextMode: "active" | "readonly") => {
+    const prevMode = verifyModeVal;
+    setVerifyModeVal(nextMode);
+    setSavingVerify(true);
+    api
+      .setSettings({ finding_verify_mode: nextMode })
+      .then((s) => {
+        onSettingsUpdated(s);
+        const label =
+          nextMode === "readonly" ? t("settings.findingVerifyModeReadonly") : t("settings.findingVerifyModeActive");
+        toast.success(t("settings.findingVerifyModeSaved", { mode: label }));
+      })
+      .catch((e) => {
+        setVerifyModeVal(prevMode);
+        toast.error(t("settings.saveFailed", { message: localizedError(e, t) }));
+      })
+      .finally(() => setSavingVerify(false));
   };
 
   return (
@@ -136,6 +187,53 @@ export function TrafficRecordingCard({
               disabled={!loaded || savingBinding}
               onCheckedChange={toggleBinding}
             />
+          }
+        />
+
+        <SettingRow
+          htmlFor="finding-verify-enabled"
+          title={t("settings.findingVerify")}
+          descriptionId="finding-verify-enabled-description"
+          badge={
+            <Badge variant={verifyEnabledVal ? "outline" : "secondary"} className="font-normal text-[11px]">
+              {verifyEnabledVal ? t("settings.findingVerifyOn") : t("settings.findingVerifyOff")}
+            </Badge>
+          }
+          description={t("settings.findingVerifyHelp")}
+          control={
+            <Switch
+              id="finding-verify-enabled"
+              aria-describedby="finding-verify-enabled-description"
+              checked={verifyEnabledVal}
+              disabled={!loaded || savingVerify}
+              onCheckedChange={toggleFindingVerify}
+            />
+          }
+        />
+
+        <SettingRow
+          htmlFor="finding-verify-mode"
+          title={t("settings.findingVerifyMode")}
+          description={t("settings.findingVerifyModeHelp")}
+          indented
+          control={
+            <Select
+              value={verifyModeVal}
+              disabled={!loaded || savingVerify || !verifyEnabledVal}
+              onValueChange={(v) => {
+                if (v === "active" || v === "readonly") {
+                  changeFindingVerifyMode(v);
+                }
+              }}
+            >
+              <SelectTrigger id="finding-verify-mode" className="w-[210px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="active">{t("settings.findingVerifyModeActive")}</SelectItem>
+                <SelectItem value="readonly">{t("settings.findingVerifyModeReadonly")}</SelectItem>
+              </SelectContent>
+            </Select>
           }
         />
       </div>

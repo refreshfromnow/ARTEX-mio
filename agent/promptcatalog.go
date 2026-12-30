@@ -142,5 +142,6 @@ func BuiltinPromptSeeds() map[string]string {
 		"auto":         autoDefaultTmpl,
 		"asset_mapper": assetMapperDefaultTmpl,
 		"pentest":      pentestDefaultTmpl,
+		"verifier":     VerifierDefaultPrompt,
 	}
 }

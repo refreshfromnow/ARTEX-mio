@@ -1138,9 +1138,10 @@ type PageQuery struct {
 	SandboxScope   string   // exact sandbox_scope ("task" | "session")
 	SandboxOwnerID string   // exact sandbox_owner_id
 	ContainerID    string   // container_id prefix match
-	SessionID      string   // exact session_id
-	IntentID       int64    // exact intent_id (>0)
-	Method         string   // exact method (case-insensitive)
+	SessionID             string   // exact session_id
+	IntentID              int64    // exact intent_id (>0)
+	IncludeTaskOnlyIntent bool     // when IntentID>0, also include intent_id=0 rows attributed to the task
+	Method                string   // exact method (case-insensitive)
 	Query          string   // broad search box: metadata columns OR captured text
 	Body           string   // content box: captured request/response text only (full-text)
 	Path           string   // url_template substring — the vulnerability's path
@@ -1260,7 +1261,11 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		add("session_id=?", sid)
 	}
 	if f.IntentID > 0 {
-		add("intent_id=?", f.IntentID)
+		if f.IncludeTaskOnlyIntent {
+			add("(intent_id=? OR intent_id=0)", f.IntentID)
+		} else {
+			add("intent_id=?", f.IntentID)
+		}
 	}
 	if m := strings.TrimSpace(f.Method); m != "" {
 		add("method=?", strings.ToUpper(m))
@@ -2401,6 +2406,12 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// NormalizeSearchHost parses a bare host, host:port, or full URL into a
+// normalized lowercase hostname and optional validated port.
+func NormalizeSearchHost(raw string) (host, port string, err error) {
+	return normalizeSearchHost(raw)
 }
 
 // normalizeSearchHost accepts the forms agents commonly have at hand while

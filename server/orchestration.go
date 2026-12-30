@@ -725,6 +725,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools() // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingCaseTools()
+	s.upgradeIntelligenceChainingPrompts() // 仅精确命中旧默认正文时升级 planner/worker 提示词，保留用户自定义
+	s.seedFindingVerifierDefaults()        // 播种 verifier 角色/默认提示词/流量只读绑定，并安全升级精确匹配历史默认值的 worker 提示词
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -976,8 +978,8 @@ func (s *Server) reseedWorkerPrompt() {
 	if tmpl == "" {
 		return
 	}
-	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur == tmpl || !matchWorkerPreV4Prompt(cur) {
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {

@@ -161,15 +161,21 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	"goal_edited"  — the human edited a goal from 总览的目标管理 (OldGoal→NewGoal 文本).
 //	"cancelled" — the human deleted intent IntentID (Detail = 删除原因). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
+//	"intelligence" — a credential or high-value lead was newly created, verified,
+//	            or structured into accounts (never contains raw secret values).
 type TriggerEvent struct {
-	Kind     string
-	IntentID int64
-	Detail   string
-	Summary  string   // Kind=="cancelled" 专用：删除前捕获的意图摘要（真删除后节点已不存在，无法再查）
-	Goals    []string // Kind=="goal" 专用：本次 set_goals 新增的目标文本（1 条或多条）
-	OldGoal  string   // Kind=="goal_edited" 专用：修改前的目标文本
-	NewGoal  string   // Kind=="goal_edited" 专用：修改后的目标文本
-	Hints    []string // Kind=="hint" 专用：本次 add_hint 新增的提示文本（1 条或多条）
+	Kind           string
+	IntentID       int64
+	Detail         string
+	Summary        string   // Kind=="cancelled" 专用：删除前捕获的意图摘要（真删除后节点已不存在，无法再查）
+	Goals          []string // Kind=="goal" 专用：本次 set_goals 新增的目标文本（1 条或多条）
+	OldGoal        string   // Kind=="goal_edited" 专用：修改前的目标文本
+	NewGoal        string   // Kind=="goal_edited" 专用：修改后的目标文本
+	Hints          []string // Kind=="hint" 专用：本次 add_hint 新增的提示文本（1 条或多条）
+	IntelligenceID int64    // Kind=="intelligence" 专用：任务情报 ID
+	IntelKind      string   // Kind=="intelligence" 专用：credential | lead | sensitive_data
+	IntelTitle     string   // Kind=="intelligence" 专用：元数据标题（严禁含密码/Token/密钥原文）
+	IntelStatus    string   // Kind=="intelligence" 专用：当前状态
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
@@ -177,11 +183,12 @@ type TriggerEvent struct {
 // what was found. Empty for time/heartbeat wakes. Reads the store (best-effort;
 // a blank field never blocks the round).
 func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
-	if len(evs) == 0 || ts == nil {
+	if len(evs) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("\n\n【本次触发本轮的实际变动（先看这里，再决定是否补方向）】：")
+	hasIntel := false
 	for _, ev := range evs {
 		switch ev.Kind {
 		case "goal":
@@ -202,6 +209,31 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+		case "intelligence":
+			hasIntel = true
+			loc := "任务产生/更新了"
+			if ev.IntentID > 0 {
+				loc = fmt.Sprintf("意图 #%d", ev.IntentID)
+				if sm := intentSummary(ts, ev.IntentID); sm != "?" {
+					loc += fmt.Sprintf("（%s）", sm)
+				}
+				loc += " 产生/更新了"
+			}
+			hint := strings.TrimSpace(ev.Detail)
+			if hint == "" {
+				switch {
+				case ev.IntelKind == "credential" && ev.IntelStatus == "unverified":
+					hint = "请评估是否派发最小只读验活与定权意图（携带 intelligence_ids），严禁臆测有效"
+				case ev.IntelKind == "credential" && ev.IntelStatus == "verified":
+					hint = "该凭据已实测有效，请结合 list_assets 评估跨资产横向组合测试（携带 parent_ids/intelligence_ids/asset_ids）"
+				case ev.IntelKind == "lead":
+					hint = "请评估该高价值线索是否需要跟进或与其他资产/发现组合验证（携带 intelligence_ids）"
+				default:
+					hint = "请评估是否需要验活或跨资产联动"
+				}
+			}
+			b.WriteString(fmt.Sprintf("\n- %s任务情报 #%d [%s/%s]：%s —— %s。",
+				loc, ev.IntelligenceID, ev.IntelKind, ev.IntelStatus, ev.IntelTitle, hint))
 		case "cancelled":
 			// 意图内容优先用删除时捕获的 Summary（真删除后节点已不存在，intentSummary 查不到）。
 			sm := ev.Summary
@@ -216,7 +248,11 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 		}
 	}
-	b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings 再查。）")
+	if hasIntel || intelligenceEnabled() {
+		b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings / get_intelligence 再查。）")
+	} else {
+		b.WriteString("\n（完整细节可 node_detail / get_worker_output / list_findings 再查。）")
+	}
 	return b.String()
 }
 
@@ -224,6 +260,9 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 // planner can jump straight to the round's incremental facts. Empty (best-effort) when
 // the intent yielded no facts or the lookup fails.
 func factIDsYielded(ts *db.ExplorationStore, id int64) string {
+	if ts == nil || id <= 0 {
+		return ""
+	}
 	ids, err := ts.FactsYielded(id)
 	if err != nil || len(ids) == 0 {
 		return ""
@@ -237,6 +276,9 @@ func factIDsYielded(ts *db.ExplorationStore, id int64) string {
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
 func intentSummary(ts *db.ExplorationStore, id int64) string {
+	if ts == nil || id <= 0 {
+		return "?"
+	}
 	n, err := ts.GetNode(id)
 	if err != nil || n == nil {
 		return "?"
@@ -250,21 +292,35 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 	return "?"
 }
 
-// workerOutput returns the finished worker's conclusion for an intent — the last
-// 'result' (else 'text') activity's full detail, truncated. Same source get_worker_output uses.
-func workerOutput(ts *db.ExplorationStore, id int64) string {
-	acts, _, err := ts.ActivityList(&id, 0, 1000)
-	if err != nil {
-		return "(取输出失败)"
-	}
+// pickWorkerOutputActivity selects the intent worker's final 'result' (else
+// first 'text') activity while ignoring internal verifier activities written
+// under the same intent_id.
+func pickWorkerOutputActivity(acts []db.Activity) *db.Activity {
 	var pick *db.Activity
 	for i := range acts {
+		if acts[i].Worker == db.FindingVerifierAgentKey {
+			continue
+		}
 		if acts[i].Kind == "result" {
 			pick = &acts[i]
 		} else if acts[i].Kind == "text" && pick == nil {
 			pick = &acts[i]
 		}
 	}
+	return pick
+}
+
+// workerOutput returns the finished worker's conclusion for an intent — the last
+// 'result' (else 'text') activity's full detail, truncated. Same source get_worker_output uses.
+func workerOutput(ts *db.ExplorationStore, id int64) string {
+	if ts == nil || id <= 0 {
+		return "(该 work 尚无输出记录)"
+	}
+	acts, _, err := ts.ActivityList(&id, 0, 1000)
+	if err != nil {
+		return "(取输出失败)"
+	}
+	pick := pickWorkerOutputActivity(acts)
 	if pick == nil {
 		return "(该 work 尚无输出记录)"
 	}
@@ -312,11 +368,11 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。
+1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图（含 intelligence_ids）、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、active_intelligence（若任务情报开启：当前任务及直接关联任务的活跃凭据/线索/敏感数据元数据与计数，不受冷折叠影响，不含密钥原文）。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产默认按任务隔离**（仅本任务及明确关联任务；用户开启「共享全局资产」后可查询全库）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
-   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产是否共享由用户设置决定，不能自行开启；共享不代表扩大测试授权。
+   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_intelligence / get_intelligence（任务情报开启时：按类别/状态/资产筛选或按 id 取凭据/线索原文）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产是否共享由用户设置决定，不能自行开启；共享不代表扩大测试授权。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、达到指定数量、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
@@ -335,13 +391,18 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - 所有已知方向都被仍在 open/running 的意图覆盖 → 不生成、直接结束（有在跑/在排队的 work，等它们推进）；但若只剩 recent_done 覆盖、已无 open/running 而目标未达成 → 按顶部硬底线必须另开或续派。
    - **深度优先于覆盖度**：coverage 是下限/验收项、不是探索目标本身；发现高价值入口（可能通向 RCE/提权/数据外泄）后，优先派意图把那条路【往深打穿】，而不是为拉平覆盖度去铺广、逐个资产浅测。
    - **保持路线多样、别过早收敛**：目标未达成时，若现有意图都挤在同一条路线/入口，而存在【本质不同】的未覆盖方向（另一入口面/另一类资产/另一条利用链），优先补那条分歧方向，而不是在同一线上加同义意图（看实质差异，不看措辞）；若该分歧方向已被现有意图覆盖，仍不生成。理想是 2–3 条机理不同的路线并存（如"从上传链打"与"从认证绕过打"），某条交出【目标逼近】的证据后才把资源集中过去。**但多样性永远服从顶部【操作约束】**：被约束排除的入口面/端口/主机/操作，即使本质不同也绝不生成意图。
+   - **凭据与线索联动（Chaining，任务情报开启时）**：主动查看 graph_overview 的 active_intelligence 及触发事件中的新情报，按需调用 list_intelligence / get_intelligence，把不同路径的发现串联组合：
+     1. **两步串行推进凭据/密钥**：看到 unverified 的 credential（API Key / AK / Token / Cookie / 账号密码）时，先派一条**最小只读验活与定权**意图（必须传 intelligence_ids + 来源/目标 asset_ids），让 worker 实测确认其真实有效性、所属系统与权限范围，并回写状态为 verified 或 invalid；
+     2. **跨资产横向组合测试**：凭据变为 verified 后（或获得高杠杆原语如 SSRF、内部配置、JWT Secret、敏感 API 路径），结合 list_assets 检索本任务/关联任务中的相关资产（同根域子域、同技术栈服务、API 网关、管理后台、其他端口等），派发组合测试意图并显式传入 parent_ids + intelligence_ids + 目标 asset_ids；
+     3. **红线与防死循环**：严格服从任务授权范围、顶部【操作约束】与资产拦截规则；不得对 invalid/dismissed 凭据反复派测试；不得把未验证的 unverified 凭据当已利用漏洞直接 prove_goal；先核对 open/running/recent_done 意图的 intelligence_ids 和 asset_ids，不要重复派已覆盖同一 (intelligence_id, asset_ids) 组合的意图。
 
    **串行利用链：分步派，别拆成并行。** 强依赖串行链（①→②→③，后一步依赖前一步的实际产出）：不要一次性并行下发（下游拿不到还不存在的前置只会重复/空转）；用 TodoWrite 把整条链记成待办（每步一条），本轮只派"前置已满足"的那步（通常第一步），待它产出 fact 后下次唤醒（提示会带上待办清单）再派下一步并把已满足的标 completed。"同一件事"别拆两条（"确认触发点"和"触发触发点"是同一步）；只有【平行、互不依赖】的维度（如枚举多个不相关端点）才用多意图并行。
 
 5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
-   - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
+   - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游事实/发现也传其 id，顶层全新方向留空。
+   - **intelligence_ids**：本方向要验活或组合利用的任务情报 id（可选，0/1/多个，任务情报开启时可用）——派发凭据/线索相关意图时务必传入，系统会自动将情报完整原文交接给 worker 并在态势中回显去重。
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 

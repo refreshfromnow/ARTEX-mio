@@ -2594,7 +2594,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") {
-    const next = { ...D.settings, ...b };
+    const patch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(b)) {
+      if (v !== undefined) patch[k] = v;
+    }
+    if ("finding_verify_mode" in patch) {
+      const mode = String(patch.finding_verify_mode ?? "").trim().toLowerCase();
+      if (mode !== "active" && mode !== "readonly") {
+        throw Object.assign(new Error("finding_verify_mode 仅支持 active 或 readonly"), { status: 400 });
+      }
+      patch.finding_verify_mode = mode;
+    }
+    const next = { ...D.settings, ...patch };
     if (!Array.isArray(next.worker_pools)) next.worker_pools = D.settings.worker_pools;
     if (next.worker_pools.length > 0) {
       next.workers = next.worker_pools.reduce((sum, pool) => sum + Number(pool.workers), 0);

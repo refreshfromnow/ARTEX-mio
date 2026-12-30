@@ -264,3 +264,64 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachIsolatesNestedSessionsAndPreservesParentSnapshot(t *testing.T) {
+	var snapshots []Snapshot
+	p := Bind(fakeProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		last := req.Messages[len(req.Messages)-1].Text()
+		return assistant("reply:" + last), "end_turn", llm.Usage{}, nil
+	}}, Model{Model: "actual"})
+
+	parentCtx, parentDeps := Attach(WithPublisher(t.Context(), func(s Snapshot) {
+		snapshots = append(snapshots, s)
+	}), Parent{TaskID: 10, ExplorationID: 20, IntentID: 30}, harness.QueryDeps{}, p)
+
+	if _, _, _, err := parentDeps.CallModelSync(parentCtx, fixture()); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("expected 2 parent snapshots, got %d", len(snapshots))
+	}
+	beforeCount := len(snapshots)
+	beforeLast := snapshots[len(snapshots)-1]
+
+	// Detached nested session: Attach, Complete, and Finish must not publish or overwrite parent.
+	nestedCtx := Detach(parentCtx)
+	nestedCtx, nestedDeps := Attach(nestedCtx, Parent{TaskID: 10, ExplorationID: 20, IntentID: 30}, harness.QueryDeps{}, p)
+	nestedReq := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("verifier nested check")}}
+	if nestedDeps.CallModelSync != nil {
+		if _, _, _, err := nestedDeps.CallModelSync(nestedCtx, nestedReq); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if _, _, _, err := p.Complete(nestedCtx, nestedReq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	Finish(nestedCtx, []llm.Message{llm.UserText("verifier nested check"), assistant("verifier done")})
+	if len(snapshots) != beforeCount {
+		t.Fatalf("detached nested session published %d unexpected snapshots", len(snapshots)-beforeCount)
+	}
+
+	// Also verify Detach strips an active attemptKey inside a boundProvider call.
+	attemptCtx := context.WithValue(parentCtx, attemptKey{}, parentCtx.Value(captureKey{}))
+	if _, _, _, err := p.Complete(Detach(attemptCtx), nestedReq); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != beforeCount {
+		t.Fatalf("detached attempt published snapshot")
+	}
+
+	// Parent capture remains completely intact and still works.
+	if !reflect.DeepEqual(snapshots[len(snapshots)-1], beforeLast) {
+		t.Fatal("parent snapshot was mutated")
+	}
+	Finish(parentCtx, append(fixture().Messages[1:], assistant("parent terminal")))
+	if len(snapshots) != beforeCount+1 {
+		t.Fatalf("expected parent Finish to still publish, got %d", len(snapshots))
+	}
+	last := snapshots[len(snapshots)-1]
+	if last.Request.Messages[len(last.Request.Messages)-1].Text() != "parent terminal" {
+		t.Fatalf("parent final snapshot corrupted: %+v", last.Request.Messages)
+	}
+}

@@ -97,6 +97,7 @@ func (s *Server) processCredentialJob(parent context.Context, item *db.Intellige
 		}
 	}()
 	result := *item.Credentials
+	hadAccounts := len(result.Accounts) > 0
 	conversationID := result.ConversationID
 	if conversationID == 0 {
 		if c, err := s.m.pg.CreateConversation(db.CredentialAgentKey, "凭据整理 · "+firstLine(item.Title, 42), nil); err == nil {
@@ -194,8 +195,11 @@ func (s *Server) processCredentialJob(parent context.Context, item *db.Intellige
 	// Use a fresh bounded persistence context so cancellation can release the lease.
 	finish, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	if err := s.m.pg.FinishCredentialJob(finish, item, result); err != nil {
-		log.Printf("[credentials] save record #%d: %v", item.ID, err)
+	latest, persisted, finishErr := s.m.pg.FinishCredentialJobReturning(finish, item, result)
+	if finishErr != nil {
+		log.Printf("[credentials] save record #%d: %v", item.ID, finishErr)
+	} else if ev, ok := credentialExtractTrigger(latest, hadAccounts, persisted); ok {
+		s.notifyTaskIntelligence(latest.TaskID, ev)
 	}
 	if conversationID > 0 {
 		detail, _ := json.Marshal(result)

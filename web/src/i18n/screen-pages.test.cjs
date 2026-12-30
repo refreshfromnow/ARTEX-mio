@@ -47,7 +47,7 @@ function load(inputFile) {
           ? load(base + "/src/" + id.slice(2))
           : id.startsWith(".")
             ? load(path.resolve(path.dirname(file), id))
-            : id === "react" && file.endsWith("/components/intelligence-panel.tsx")
+            : id === "react" && file.replace(/\\/g, "/").endsWith("/components/intelligence-panel.tsx")
               ? {
                   ...React,
                   useState(initial) {
@@ -92,7 +92,7 @@ test("all main pages render English fixed labels and switch back", async () => {
   const files = fs.readdirSync(main, { recursive: true }).filter((f) => f.endsWith("page.tsx"));
   assert.ok(files.length >= 27);
   for (const f of files) {
-    route = "/" + f.replace("/page.tsx", "");
+    route = "/" + f.replace(/\\/g, "/").replace("/page.tsx", "");
     const Page = load(main + "/" + f).default;
     await i18n.changeLanguage("en");
     const english = visible(render(Page));
@@ -129,7 +129,7 @@ test("all task detail tabs render their English fixed UI", async () => {
 });
 
 test("intelligence renders real preview responses, populated records and localized errors", async () => {
-  const file = base + "/src/components/intelligence-panel.tsx";
+  const file = path.resolve(base + "/src/components/intelligence-panel.tsx");
   const { IntelligencePanel } = load(file);
   const transport = load(base + "/src/lib/mock/handler.ts");
   const original = "原始情报内容";
@@ -303,6 +303,7 @@ test("scope errors, source labels and Repeater defaults translate only at UI bou
   assert.equal(agentDisplayName({ key: "goals", name: "目标拆解" }, ui), "Goal decomposition");
   assert.equal(agentDisplayName({ key: "custom", name: "目标拆解" }, ui), "目标拆解");
   assert.equal(agentDisplayName({ key: "goals", name: "自定义名称" }, ui), "自定义名称");
+  assert.equal(agentDisplayName({ key: "verifier", name: "发现入库核验" }, ui), "Finding verifier");
   const { taskAssetSourceLabel, taskAssetTypeLabel } = load(base + "/src/lib/task-assets.ts");
   assert.equal(taskAssetSourceLabel("manual", ui), "Added manually");
   assert.equal(taskAssetTypeLabel("root_domain", ui), "Root domain");
@@ -328,7 +329,7 @@ test("every fixed UI key resolves and English resources contain no untranslated 
           assert.ok(resources.en.translation[n.arguments[0].text], `${file}: ${n.arguments[0].text}`);
         if (ts.isJsxText(n) && /[\p{Script=Han}]/u.test(n.text))
           assert.ok(
-            file.endsWith("/language-switcher.tsx") && n.text.trim() === "简体中文",
+            file.replace(/\\/g, "/").endsWith("/language-switcher.tsx") && n.text.trim() === "简体中文",
             `${file}: ${n.text.trim()}`,
           );
         ts.forEachChild(n, walk);
@@ -404,4 +405,74 @@ test("ContainerRoutesTab localizes effective egress without mixed Chinese/Englis
   const zhHtml = visible(render(ContainerRoutesTab, { proxyPool: [], routesState, onRefresh: async () => undefined }));
   assert.match(zhHtml, /当前生效出口/);
   assert.match(zhHtml, /直连 \(全局\)/);
+});
+
+test("TrafficRecordingCard renders finding verification controls and mock PUT preserves partial settings", async () => {
+  const { TrafficRecordingCard } = load(
+    base + "/src/app/(main)/system/settings/_components/traffic-security-cards.tsx",
+  );
+  const transport = load(base + "/src/lib/mock/handler.ts");
+
+  await i18n.changeLanguage("en");
+  const enHtml = visible(
+    render(TrafficRecordingCard, {
+      loaded: true,
+      trafficCapture: true,
+      agentTrafficBinding: true,
+      findingVerifyEnabled: true,
+      findingVerifyMode: "active",
+      onSettingsUpdated: noop,
+    }),
+  );
+  assert.doesNotMatch(enHtml, /[\p{Script=Han}]/u, enHtml);
+  assert.match(enHtml, /Pre-ingestion finding verification/);
+  assert.match(enHtml, /Verification mode/);
+
+  await i18n.changeLanguage("zh-CN");
+  const zhHtml = visible(
+    render(TrafficRecordingCard, {
+      loaded: true,
+      trafficCapture: true,
+      agentTrafficBinding: true,
+      findingVerifyEnabled: true,
+      findingVerifyMode: "readonly",
+      onSettingsUpdated: noop,
+    }),
+  );
+  assert.match(zhHtml, /发现入库前独立核验/);
+  assert.match(zhHtml, /独立核验模式/);
+
+  const before = { ...(await transport.mockHandle("GET", "/settings")) };
+  try {
+    const afterMode = await transport.mockHandle(
+      "PUT",
+      "/settings",
+      JSON.stringify({ finding_verify_mode: "readonly" }),
+    );
+    assert.equal(afterMode.finding_verify_mode, "readonly");
+    assert.equal(afterMode.finding_verify_enabled, before.finding_verify_enabled);
+    assert.equal(afterMode.agent_traffic_binding, before.agent_traffic_binding);
+
+    const afterToggle = await transport.mockHandle(
+      "PUT",
+      "/settings",
+      JSON.stringify({ finding_verify_enabled: false }),
+    );
+    assert.equal(afterToggle.finding_verify_enabled, false);
+    assert.equal(afterToggle.finding_verify_mode, "readonly");
+
+    await assert.rejects(
+      () => transport.mockHandle("PUT", "/settings", JSON.stringify({ finding_verify_mode: "invalid" })),
+      /finding_verify_mode/,
+    );
+  } finally {
+    await transport.mockHandle(
+      "PUT",
+      "/settings",
+      JSON.stringify({
+        finding_verify_enabled: before.finding_verify_enabled,
+        finding_verify_mode: before.finding_verify_mode,
+      }),
+    );
+  }
 });

@@ -338,7 +338,9 @@ const (
 	settingBrowserScreenshot   = "browser_screenshot_enabled"
 	settingScreenshotTimestamp = "browser_screenshot_timestamp_enabled"
 	settingOpsecEnabled        = "opsec_enabled"
-	settingAgentTrafficBinding = "agent_traffic_binding"
+	settingAgentTrafficBinding  = "agent_traffic_binding"
+	settingFindingVerifyEnabled = "finding_verify_enabled"
+	settingFindingVerifyMode    = "finding_verify_mode"
 	settingWebSearchOn         = "web_search_enabled"
 	settingWebSearchBackend    = "web_search_backend"
 	settingBraveKey            = "brave_search_api_key"
@@ -378,7 +380,9 @@ const (
 	// Default states for core evidence/intelligence toggles when unset in DB.
 	defaultBrowserScreenshot   = true
 	defaultScreenshotTimestamp = true
-	defaultAgentTrafficBinding = true
+	defaultAgentTrafficBinding  = true
+	defaultFindingVerifyEnabled = true
+	defaultFindingVerifyMode    = agent.FindingVerifyModeActive
 )
 
 // WorkerPool binds a number of worker slots to one LLM profile. Profile IDs are
@@ -2463,6 +2467,40 @@ func (t *Task) NotifyFinding(intentID int64, summary string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
 	t.trigMu.Unlock()
 	t.Notify()
+}
+
+// NotifyIntelligence records an intelligence trigger event (newly discovered
+// credential/lead, verified credential, or first structured account extraction)
+// and wakes the planner via plain Notify(). It strictly respects pause, queue,
+// and terminal gates so it never revives paused or finished tasks, and deduplicates
+// identical pending events to prevent wake storms.
+func (t *Task) NotifyIntelligence(ev agent.TriggerEvent) bool {
+	if t == nil || ev.IntelligenceID <= 0 || strings.TrimSpace(ev.IntelKind) == "" {
+		return false
+	}
+	s := t.lifecycleSnapshot()
+	if s.Paused || s.Queued || isTerminalStatus(s.Status) {
+		return false
+	}
+	ev.Kind = "intelligence"
+	ev.IntelKind = strings.TrimSpace(ev.IntelKind)
+	ev.IntelTitle = strings.TrimSpace(ev.IntelTitle)
+	ev.IntelStatus = strings.TrimSpace(ev.IntelStatus)
+	ev.Detail = strings.TrimSpace(ev.Detail)
+	t.trigMu.Lock()
+	for _, existing := range t.pendingTriggers {
+		if existing.Kind == "intelligence" &&
+			existing.IntelligenceID == ev.IntelligenceID &&
+			existing.IntelStatus == ev.IntelStatus &&
+			existing.Detail == ev.Detail {
+			t.trigMu.Unlock()
+			return false
+		}
+	}
+	t.pendingTriggers = append(t.pendingTriggers, ev)
+	t.trigMu.Unlock()
+	t.Notify()
+	return true
 }
 
 // NotifyGoal records that one OR MORE goals were added in a single set_goals call —

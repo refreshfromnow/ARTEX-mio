@@ -99,6 +99,10 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "agent_key 不能为空")
 		return
 	}
+	if req.AgentKey == agent.VerifierAgentKey {
+		writeErr(w, 400, agent.ErrVerifierInternalOnly.Error())
+		return
+	}
 	if utf8.RuneCountInString(req.AgentKey) > maxConversationAgentKeyRunes {
 		writeErr(w, 400, fmt.Sprintf("agent_key 最多 %d 个字符", maxConversationAgentKeyRunes))
 		return

@@ -45,6 +45,9 @@ export const settingsMessages = {
   "settings.category.chatHint": ["输入与交互偏好", "Input and interaction preferences"],
   "settings.trafficBindingEnabled": ["已开启 Agent 自动绑定流量", "Automatic traffic binding enabled"],
   "settings.trafficBindingDisabled": ["已关闭 Agent 自动绑定流量", "Automatic traffic binding disabled"],
+  "settings.findingVerifyEnabled": ["已开启发现入库前独立核验", "Pre-ingestion finding verification enabled"],
+  "settings.findingVerifyDisabled": ["已关闭发现入库前独立核验", "Pre-ingestion finding verification disabled"],
+  "settings.findingVerifyModeSaved": ["已切换核验模式为：{{mode}}", "Verification mode set to: {{mode}}"],
   "settings.noaEnabled": [
     "已开启 noa 上下文压缩（对之后启动的运行生效）",
     "noa context compaction enabled; applies to runs started afterward",
@@ -209,6 +212,20 @@ export const settingsMessages = {
   ],
   "settings.bindingOn": ["已开启 · 会增加 Token 消耗", "Enabled · Uses additional tokens"],
   "settings.bindingOff": ["已关闭 · 可继续人工绑定", "Disabled · Manual binding remains available"],
+  "settings.findingVerify": ["发现入库前独立核验", "Pre-ingestion finding verification"],
+  "settings.findingVerifyHelp": [
+    "默认开启。在 report_finding 写入漏洞库与触发通知前，由独立核验角色复核异常与正常对照证据，过滤误报。关闭后仍保留证据长度、外部执行记录与去重驳回等确定性门禁。",
+    "Enabled by default. Before report_finding saves a finding or triggers notifications, an independent verifier checks anomaly and baseline evidence to filter false positives. Deterministic submission gates remain active even when disabled.",
+  ],
+  "settings.findingVerifyOn": ["已开启 · 独立核验通过后入库", "Enabled · Verified before saving"],
+  "settings.findingVerifyOff": ["已关闭 · 仅确定性门禁生效", "Disabled · Deterministic gates only"],
+  "settings.findingVerifyMode": ["独立核验模式", "Verification mode"],
+  "settings.findingVerifyModeHelp": [
+    "选择独立核验角色的工作方式：独立实测在隔离会话中执行最小化只读幂等复现；只读复核仅核对历史活动与已录制流量，不发起外部请求。",
+    "Choose how the independent verifier operates: Active runs minimal read-only idempotent checks in an isolated session; Read-only reviews historical activity and recorded traffic without making external requests.",
+  ],
+  "settings.findingVerifyModeActive": ["独立实测（active）", "Active verification (active)"],
+  "settings.findingVerifyModeReadonly": ["只读复核（readonly）", "Read-only review (readonly)"],
   "settings.browserSecurity": ["浏览器与报告安全", "Browser and report security"],
   "settings.browserSecurityHelp": [
     "集中管理报告截图、截图时间和目标交互的 OPSEC 准则。开关只影响后续 Agent 运行。",
@@ -820,6 +837,10 @@ export const settingsMessages = {
   "settings.keywords.trafficBinding": [
     "Agent 自动绑定流量 数据包 报告 evidence",
     "Agent automatic traffic binding packets report evidence",
+  ],
+  "settings.keywords.findingVerify": [
+    "发现核验 漏洞核验 独立复核 误报 实测 只读 verifier active readonly",
+    "finding verification review false positive active readonly verifier",
   ],
   "settings.keywords.browserSecurity": [
     "截图 浏览器报告时间 OPSEC 请求头 代理 TLS 流量",

@@ -59,6 +59,8 @@ interface SettingsFormState {
   browserScreenshotTimestamp: boolean;
   opsecEnabled: boolean;
   agentTrafficBinding: boolean;
+  findingVerifyEnabled: boolean;
+  findingVerifyMode: "active" | "readonly";
   webSearch: boolean;
   backend: string;
   braveKeySet: boolean;
@@ -86,6 +88,8 @@ const DEFAULT_SETTINGS_STATE: SettingsFormState = {
   browserScreenshotTimestamp: true,
   opsecEnabled: false,
   agentTrafficBinding: true,
+  findingVerifyEnabled: true,
+  findingVerifyMode: "active",
   webSearch: false,
   backend: "ddgs",
   braveKeySet: false,
@@ -114,6 +118,8 @@ function mapSettingsToState(s: Settings): SettingsFormState {
     browserScreenshotTimestamp: s.browser_screenshot_timestamp_enabled !== false,
     opsecEnabled: !!s.opsec_enabled,
     agentTrafficBinding: s.agent_traffic_binding !== false,
+    findingVerifyEnabled: s.finding_verify_enabled !== false,
+    findingVerifyMode: s.finding_verify_mode === "readonly" ? "readonly" : "active",
     webSearch: !!s.web_search_enabled,
     backend: s.web_search_backend || "ddgs",
     braveKeySet: !!s.brave_key_set,
@@ -282,12 +288,18 @@ export default function SystemSettingsPage() {
     {
       id: "trafficRecording",
       category: "traffic",
-      keywordKeys: ["settings.keywords.trafficCapture", "settings.keywords.trafficBinding"],
+      keywordKeys: [
+        "settings.keywords.trafficCapture",
+        "settings.keywords.trafficBinding",
+        "settings.keywords.findingVerify",
+      ],
       render: () => (
         <TrafficRecordingCard
           loaded={loaded}
           trafficCapture={state.trafficCapture}
           agentTrafficBinding={state.agentTrafficBinding}
+          findingVerifyEnabled={state.findingVerifyEnabled}
+          findingVerifyMode={state.findingVerifyMode}
           onSettingsUpdated={apply}
         />
       ),

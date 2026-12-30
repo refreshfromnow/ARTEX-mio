@@ -1022,6 +1022,8 @@ export interface Settings {
   task_auto_title_enabled: boolean; // Agent 创建任务时自动生成任务名称
   chat_auto_title_enabled: boolean; // 对话首条消息后自动生成会话标题
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认开启；不影响人工绑定
+  finding_verify_enabled?: boolean; // 发现入库前独立核验总开关（默认开启）
+  finding_verify_mode?: "active" | "readonly"; // 独立核验模式：active=独立实测，readonly=只读复核
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.

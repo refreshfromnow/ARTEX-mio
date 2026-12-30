@@ -168,26 +168,36 @@ func (d *DB) ClaimCredentialJob(ctx context.Context, bind bool, taskID int64) (*
 	return d.GetIntelligence(ctx, id)
 }
 func (d *DB) FinishCredentialJob(ctx context.Context, item *Intelligence, result CredentialAnalysis) error {
+	_, _, err := d.FinishCredentialJobReturning(ctx, item, result)
+	return err
+}
+
+// FinishCredentialJobReturning persists the extraction result under the lease
+// and returns (latestRow, true, nil) ONLY when this lease actually committed
+// the updated credential_analysis while the feature remained enabled and the
+// task remained live (not deleted, archived, or archiving). When disabled,
+// preempted, or skipped due to task lifecycle, it returns (nil, false, nil).
+func (d *DB) FinishCredentialJobReturning(ctx context.Context, item *Intelligence, result CredentialAnalysis) (*Intelligence, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	defer tx.Rollback()
 	// Serialize completion with both settings toggles. A disabled feature cannot
 	// publish a newly derived result or newly matched traffic after switching off.
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7337741006)`); err != nil {
-		return err
+		return nil, false, err
 	}
 	var enabled, binding bool
 	if err = tx.QueryRowContext(ctx, `SELECT (EXISTS(SELECT 1 FROM settings WHERE key=$1 AND value IN ('true','1')) AND NOT EXISTS(SELECT 1 FROM settings WHERE key='task_intelligence_enabled' AND value NOT IN ('true','1'))),EXISTS(SELECT 1 FROM settings WHERE key=$2 AND value IN ('true','1'))`, SettingCredentialAgent, SettingCredentialTraffic).Scan(&enabled, &binding); err != nil {
-		return err
+		return nil, false, err
 	}
 	if !enabled {
 		_, err = tx.ExecContext(ctx, `UPDATE task_intelligence SET credential_analysis=credential_analysis||'{"state":"queued"}'::jsonb WHERE id=$1 AND credential_analysis->>'lease'=$2`, item.ID, item.Credentials.Lease)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
-		return tx.Commit()
+		return nil, false, tx.Commit()
 	}
 	if !binding {
 		result.Traffic = item.Credentials.Traffic
@@ -200,16 +210,27 @@ func (d *DB) FinishCredentialJob(ctx context.Context, item *Intelligence, result
 	result.ProcessedAt = &now
 	raw, err := json.Marshal(result)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE task_intelligence i SET credential_analysis=$3::jsonb
- WHERE i.id=$1 AND i.credential_analysis->>'lease'=$2
- AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=i.task_id AND t.deleted_at IS NULL AND t.archived_at IS NULL)
- AND NOT EXISTS(SELECT 1 FROM task_archives a WHERE a.task_id=i.task_id AND a.state IN ('archive_queued','archiving','restore_queued','restoring','delete_queued','deleting'))`, item.ID, item.Credentials.Lease, string(raw))
+	latest, err := scanIntelligence(tx.QueryRowContext(ctx, `UPDATE task_intelligence i SET credential_analysis=$3::jsonb
+ FROM tasks t
+ WHERE t.id=i.task_id AND i.id=$1 AND i.credential_analysis->>'lease'=$2
+ AND t.deleted_at IS NULL AND t.archived_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM task_archives a WHERE a.task_id=i.task_id AND a.state IN ('archive_queued','archiving','restore_queued','restoring','delete_queued','deleting'))
+ RETURNING `+intelligenceQualifiedCols+intelligenceSourceSession, item.ID, item.Credentials.Lease, string(raw)), true)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err = tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return latest, true, nil
 }
 func (d *DB) RetryCredentialJob(ctx context.Context, taskID, id int64) error {
 	result, err := d.ExecContext(ctx, `UPDATE task_intelligence i SET credential_analysis=COALESCE(credential_analysis,'{}'::jsonb)||'{"state":"queued","error":"","force_extract":true}'::jsonb

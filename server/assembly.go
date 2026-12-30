@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -221,13 +222,104 @@ func seedPrompts(pg *db.DB) {
 	}
 }
 
-// wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
-// edits survive restart) and wires the DB tools table into the agent runtime: at
-// tool-assembly time each built-in tool is filtered by its agent binding / enabled
-// flag and, if kept, wrapped so the model sees the DB-overridden description/schema
-// and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
-func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) }
+func parseSourceSessionIntentID(session string) int64 {
+	if !strings.HasPrefix(session, "intent:") {
+		return 0
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(session, "intent:"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// intelligenceRecordTrigger decides whether a RecordIntelligence write should
+// wake the task's planner. Only newly created credential/lead records (not
+// dismissed/invalid) or a dedup hit that actually upgrades a credential to
+// verified trigger a wake-up, preventing wake storms on repeated writes.
+func intelligenceRecordTrigger(item *db.Intelligence, intentID int64) (agent.TriggerEvent, bool) {
+	if item == nil {
+		return agent.TriggerEvent{}, false
+	}
+	if intentID <= 0 {
+		intentID = parseSourceSessionIntentID(item.SourceSession)
+	}
+	switch {
+	case item.Created && (item.Kind == "credential" || item.Kind == "lead") && item.Status != "invalid" && item.Status != "dismissed":
+		return agent.TriggerEvent{
+			Kind:           "intelligence",
+			IntentID:       intentID,
+			IntelligenceID: item.ID,
+			IntelKind:      item.Kind,
+			IntelTitle:     item.Title,
+			IntelStatus:    item.Status,
+		}, true
+	case !item.Created && item.Kind == "credential" && item.Status == "verified" && item.PrevStatus != "verified":
+		return agent.TriggerEvent{
+			Kind:           "intelligence",
+			IntentID:       intentID,
+			IntelligenceID: item.ID,
+			IntelKind:      item.Kind,
+			IntelTitle:     item.Title,
+			IntelStatus:    item.Status,
+			Detail:         "凭据已实测验证有效，请结合 list_assets 评估跨资产横向组合测试",
+		}, true
+	default:
+		return agent.TriggerEvent{}, false
+	}
+}
+
+// intelligenceStatusTrigger decides whether an UpdateIntelligenceStatusWithEvidence
+// transition should wake the planner. Only a fresh transition of a credential to
+// verified wakes the planner; invalid/dismissed/repeated transitions do not.
+func intelligenceStatusTrigger(updated *db.Intelligence, intentID int64) (agent.TriggerEvent, bool) {
+	if updated == nil || updated.Kind != "credential" || updated.Status != "verified" || updated.PrevStatus == "verified" {
+		return agent.TriggerEvent{}, false
+	}
+	if intentID <= 0 {
+		intentID = parseSourceSessionIntentID(updated.SourceSession)
+	}
+	return agent.TriggerEvent{
+		Kind:           "intelligence",
+		IntentID:       intentID,
+		IntelligenceID: updated.ID,
+		IntelKind:      updated.Kind,
+		IntelTitle:     updated.Title,
+		IntelStatus:    updated.Status,
+		Detail:         "凭据已实测验证有效，请结合 list_assets 评估跨资产横向组合测试",
+	}, true
+}
+
+// credentialExtractTrigger decides whether a finished credential-extraction job
+// should emit a one-time planner wake-up based on the freshly persisted DB row.
+// Fires only when this lease actually persisted a ready result, accounts were
+// extracted for the first time, and the latest status is still "unverified"
+// (excluding credentials already marked verified/invalid/dismissed concurrently).
+func credentialExtractTrigger(latest *db.Intelligence, hadAccounts, persisted bool) (agent.TriggerEvent, bool) {
+	if !persisted || latest == nil || hadAccounts || latest.Credentials == nil {
+		return agent.TriggerEvent{}, false
+	}
+	if latest.Credentials.State != "ready" || len(latest.Credentials.Accounts) == 0 {
+		return agent.TriggerEvent{}, false
+	}
+	if latest.Status != "unverified" {
+		return agent.TriggerEvent{}, false
+	}
+	return agent.TriggerEvent{
+		Kind:           "intelligence",
+		IntentID:       parseSourceSessionIntentID(latest.SourceSession),
+		IntelligenceID: latest.ID,
+		IntelKind:      latest.Kind,
+		IntelTitle:     latest.Title,
+		IntelStatus:    latest.Status,
+		Detail:         fmt.Sprintf("凭据整理完成，首次拆解出 %d 组结构化账号线索，请评估验活与定权", len(latest.Credentials.Accounts)),
+	}, true
+}
+
+// wireIntelligenceCallbacks binds the agent package's intelligence hooks to PG
+// and an optional task-wake callback. Separated from wireTools so live Server
+// instances can attach task notifications without changing wireTools' signature.
+func wireIntelligenceCallbacks(pg *db.DB, notify func(taskID int64, ev agent.TriggerEvent)) {
 	agent.IntelligenceEnabled = func() bool { return pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) }
 	agent.IntelligenceRecord = func(ctx context.Context, taskID, nodeID int64, worker string, input db.IntelligenceInput) (int64, error) {
 		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
@@ -244,8 +336,59 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				agent.CredentialRecorded()
 			}
 		}
+		if notify != nil {
+			if ev, ok := intelligenceRecordTrigger(item, agent.RunInfoFrom(ctx).IntentID); ok {
+				notify(taskID, ev)
+			}
+		}
 		return item.ID, nil
 	}
+	agent.IntelligenceList = func(ctx context.Context, f db.IntelligenceFilter) (*db.IntelligencePage, error) {
+		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
+			return nil, fmt.Errorf("任务情报功能已关闭")
+		}
+		if f.TaskID <= 0 {
+			return nil, db.ErrIntelligenceNotFound
+		}
+		return pg.ListIntelligence(ctx, f)
+	}
+	agent.IntelligenceGet = func(ctx context.Context, taskID int64, ids []int64) ([]*db.Intelligence, error) {
+		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
+			return nil, fmt.Errorf("任务情报功能已关闭")
+		}
+		return pg.GetIntelligenceByIDsInTaskScope(ctx, taskID, ids)
+	}
+	agent.IntelligenceOverview = func(ctx context.Context, taskID int64, limit int) (*db.IntelligenceOverview, error) {
+		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
+			return nil, fmt.Errorf("任务情报功能已关闭")
+		}
+		return pg.IntelligenceOverviewInTaskScope(ctx, taskID, limit)
+	}
+	agent.IntelligenceUpdateStatus = func(ctx context.Context, taskID, id int64, upd db.IntelligenceStatusUpdate) (*db.Intelligence, error) {
+		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
+			return nil, fmt.Errorf("任务情报功能已关闭")
+		}
+		updated, err := pg.UpdateIntelligenceStatusWithEvidence(ctx, taskID, id, upd)
+		if err != nil {
+			return nil, err
+		}
+		if notify != nil {
+			if ev, ok := intelligenceStatusTrigger(updated, agent.RunInfoFrom(ctx).IntentID); ok {
+				notify(taskID, ev)
+			}
+		}
+		return updated, nil
+	}
+}
+
+// wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
+// edits survive restart) and wires the DB tools table into the agent runtime: at
+// tool-assembly time each built-in tool is filtered by its agent binding / enabled
+// flag and, if kept, wrapped so the model sees the DB-overridden description/schema
+// and缺省入参 get injected. MCP/skill/host tools have no row and pass through.
+func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
+	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) }
+	wireIntelligenceCallbacks(pg, nil)
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
